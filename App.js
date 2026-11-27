@@ -9,7 +9,7 @@ const employeeAppUrl = process.env.EXPO_PUBLIC_EMPLOYEE_APP_URL || 'https://myhr
 const backendUrl = employeeAppUrl.split('/?')[0].replace(/\/$/, '');
 const CLOUDFLARE_MODE = String(process.env.EXPO_PUBLIC_BACKEND_MODE || '').toLowerCase() === 'cloudflare' || /workers\.dev/i.test(employeeAppUrl);
 const LOCATION_CHANNEL_ID = 'com.fruitmaster.employee:fruitmaster-background-location-v2';
-const APP_VERSION = '1.0.48';
+const APP_VERSION = '1.0.49';
 const APK_URL = 'https://raw.githubusercontent.com/yasirshah405-dev/MyHR/main/my-hr.apk';
 // The employee is sampled once per hour while attendance is active. The
 // immediate check-in reading is still sent so the employer sees a first point
@@ -79,6 +79,9 @@ function requestNativeNotificationPermission() {
 }
 
 async function registerNativePush(accessToken) {
+  if (!String(accessToken || '').trim()) {
+    throw permissionError('Sign in to your employee account before enabling notifications.', 'notifications-auth');
+  }
   const Notifications = await requestNativeNotificationPermission();
   const projectId = Constants.expoConfig?.extra?.eas?.projectId || Constants.easConfig?.projectId;
   if (!projectId) throw new Error('The native notification project is not configured yet.');
@@ -113,8 +116,21 @@ async function registerNativePush(accessToken) {
     body: JSON.stringify({ expoPushToken: token, platform: Platform.OS })
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error || 'Could not register native notifications.');
+  if (!response.ok) {
+    const serverMessage = String(body.error || '');
+    const authFailure = response.status === 401 || /authentication required|invalid session|session expired/i.test(serverMessage);
+    const error = permissionError(
+      authFailure ? 'Sign in to your employee account before enabling notifications.' : (serverMessage || 'Could not register native notifications.'),
+      authFailure ? 'notifications-auth' : 'notifications-register'
+    );
+    error.status = response.status;
+    throw error;
+  }
   return token;
+}
+
+function isNotificationAuthError(error) {
+  return Boolean(error && (error.code === 'notifications-auth' || error.status === 401 || /authentication required|invalid session|session expired/i.test(String(error.message || ''))));
 }
 
 function permissionError(message, code) {
@@ -410,7 +426,9 @@ export default function App() {
     if (messageData.type === 'native-notification-request') {
       const session = nativeSessionRef.current;
       if (!session || !session.access_token) {
-        setPermissionIssue({ kind: 'notifications', code: 'notifications-session', text: 'Sign in again so this app can enable Android notifications.' });
+        // This message can arrive while the WebView is still at the login
+        // screen. Do not show a phone-settings error before authentication.
+        setPermissionIssue(null);
         return;
       }
       try {
@@ -418,8 +436,14 @@ export default function App() {
         setPermissionIssue(null);
         setMessage('Notifications are active.');
       } catch (error) {
-        setPermissionIssue({ kind: 'notifications', code: error.code || 'notifications', text: error.message || 'Notifications could not be enabled.' });
-        setMessage(error.message || 'Notifications could not be enabled.');
+        if (isNotificationAuthError(error)) {
+          nativeSessionRef.current = null;
+          setPermissionIssue(null);
+          setMessage('Sign in to your employee account to enable notifications.');
+        } else {
+          setPermissionIssue({ kind: 'notifications', code: error.code || 'notifications', text: error.message || 'Notifications could not be enabled.' });
+          setMessage(error.message || 'Notifications could not be enabled.');
+        }
       }
       return;
     }
@@ -466,6 +490,10 @@ export default function App() {
       return;
     }
     if (messageData.type === 'cloudflare-session' && messageData.session?.access_token) {
+      // Ignore tokens emitted while the WebView is still at the login gate.
+      // A saved token without a resolved employee must never trigger push
+      // registration or a permission card.
+      if (!messageData.user?.id) return;
       const nativeSession = { access_token: messageData.session.access_token, user: messageData.user || null };
       nativeSessionRef.current = nativeSession;
       let notificationError = null;
@@ -493,8 +521,14 @@ export default function App() {
         setPermissionIssue({ kind: 'location', code: locationError.code || 'location', text: locationError.message || 'Native location services could not be enabled.' });
         setMessage(locationError.message || 'Native location services could not be enabled.');
       } else if (notificationError) {
-        setPermissionIssue({ kind: 'notifications', code: notificationError.code || 'notifications', text: notificationError.message || 'Notifications could not be enabled.' });
-        setMessage(nativeLocationActiveRef.current ? 'Live location is active. Push notifications are temporarily unavailable.' : (notificationError.message || 'Push notifications are temporarily unavailable.'));
+        if (isNotificationAuthError(notificationError)) {
+          nativeSessionRef.current = null;
+          setPermissionIssue(null);
+          setMessage('Sign in to your employee account to enable notifications.');
+        } else {
+          setPermissionIssue({ kind: 'notifications', code: notificationError.code || 'notifications', text: notificationError.message || 'Notifications could not be enabled.' });
+          setMessage(nativeLocationActiveRef.current ? 'Live location is active. Push notifications are temporarily unavailable.' : (notificationError.message || 'Push notifications are temporarily unavailable.'));
+        }
       } else {
         setPermissionIssue(null);
         setMessage(nativeLocationActiveRef.current ? 'Notifications and live location are active.' : 'Notifications are active. Live location starts after employee sign-in.');
@@ -512,17 +546,9 @@ export default function App() {
 
   useEffect(() => {
     checkForUpdate();
-    // Ask for Android notification permission on the first launch, before
-    // sign-in. Token registration still happens after the employee session
-    // is available, but permission must not depend on WebView timing.
-    // Request immediately after the native screen mounts so Android presents
-    // its real Allow / Don't allow dialog instead of waiting for sign-in or a
-    // WebView callback.
-    requestNativeNotificationPermission().catch((error) => {
-      if (error && error.code === 'notifications-permission') {
-        setPermissionIssue({ kind: 'notifications', code: error.code, text: error.message });
-      }
-    });
+    // Notification permission is requested only after the WebView sends a
+    // confirmed employee session. Asking on the login screen caused the app
+    // to show an authentication error as if it were a phone permission issue.
     restoreNativeServices();
     stopBackgroundTracking().then(() => setTracking(false)).catch(() => setTracking(false));
     const { data: listener } = supabase.auth.onAuthStateChange((_event, next) => {
